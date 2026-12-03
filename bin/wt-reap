@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# wt-reap: retire the git worktrees whose work is already on the base branch.
+# DRY RUN unless you pass the literal --yes. Rules and options: wt-reap --help
+# (the work is in lib/wt_reap.py; python3 is required).
+set -euo pipefail
+
+# Find lib/ through any symlink, so bin/ can be linked onto PATH.
+WT_SELF="${BASH_SOURCE[0]}"
+while [ -L "$WT_SELF" ]; do
+  WT_LINK="$(readlink "$WT_SELF")"
+  case "$WT_LINK" in /*) WT_SELF="$WT_LINK" ;; *) WT_SELF="$(dirname "$WT_SELF")/$WT_LINK" ;; esac
+done
+WT_LIB="$(cd "$(dirname "$WT_SELF")/../lib" && pwd -P)"
+# shellcheck source=lib/common.sh
+. "$WT_LIB/common.sh"
+command -v python3 >/dev/null 2>&1 || wt_die "python3 is required." 127
+command -v git >/dev/null 2>&1 || wt_die "git is required." 127
+if wt_locate_roots; then wt_load_config; fi
+exec python3 "$WT_LIB/wt_reap.py" "$@"

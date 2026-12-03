@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# A git whose `worktree list --porcelain` answers from $FAKE_WT_LIST (a file, or
+# the word FAIL). Everything else is the real git.
+if [ "$*" = "worktree list --porcelain" ] && [ -n "${FAKE_WT_LIST:-}" ]; then
+  [ "$FAKE_WT_LIST" != FAIL ] || { echo "fatal: fake failure" >&2; exit 128; }
+  cat "$FAKE_WT_LIST"
+  exit 0
+fi
+exec "$REAL_GIT" "$@"

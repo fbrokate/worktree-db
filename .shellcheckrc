@@ -1,0 +1,5 @@
+# lib/ is sourced by bin/: follow it, from the sourcing script's own directory.
+external-sources=true
+source-path=SCRIPTDIR
+source-path=SCRIPTDIR/../lib
+source-path=SCRIPTDIR/..

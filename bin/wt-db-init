@@ -1,0 +1,145 @@
+#!/usr/bin/env bash
+# wt-db-init: give THIS worktree its own database, cloned from the golden template.
+#
+# After it, a migration reset here can only ever wipe this clone. Idempotent:
+#   1. refuse below the disk floor;
+#   2. derive <prefix><slug> from the worktree's directory name;
+#   3. if that database exists, skip ONLY when it is this tree's own (its owner
+#      token matches); another tree's, or an unmarked one, is refused with the cure;
+#   4. else clone the golden, only if it is a COMPLETED build, and stamp the owner;
+#   5. write this worktree's env file (see wt-db-env).
+#
+# Usage: wt-db-init [--preview [--port N]] [--prod-server] [--adopt] [--dry-run]
+#   --preview      a worktree whose server a person looks at (see wt-db-env --help)
+#   --port N       the preview's port (default WT_PREVIEW_PORT); needs --preview
+#   --prod-server  write WT_POOL_MAX_PROD as the pool cap instead of WT_POOL_MAX
+#   --adopt        stamp an UNMARKED existing clone as this tree's. A clone stamped
+#                  by another tree is never adopted
+#   --dry-run      print the plan; contact no database, write no file
+#   -h, --help
+set -euo pipefail
+
+# Find lib/ through any symlink, so bin/ can be linked onto PATH.
+WT_SELF="${BASH_SOURCE[0]}"
+while [ -L "$WT_SELF" ]; do
+  WT_LINK="$(readlink "$WT_SELF")"
+  case "$WT_LINK" in /*) WT_SELF="$WT_LINK" ;; *) WT_SELF="$(dirname "$WT_SELF")/$WT_LINK" ;; esac
+done
+WT_LIB="$(cd "$(dirname "$WT_SELF")/../lib" && pwd -P)"
+# shellcheck source=lib/common.sh
+. "$WT_LIB/common.sh"
+# shellcheck source=lib/env.sh
+. "$WT_LIB/env.sh"
+# shellcheck source=lib/gates.sh
+. "$WT_LIB/gates.sh"
+# shellcheck source=lib/owner.sh
+. "$WT_LIB/owner.sh"
+
+MODE=default
+POOL=dev
+PORT=""
+ADOPT=0
+DRY_RUN=0
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --preview) MODE=preview ;;
+    --prod-server) POOL=prod ;;
+    --adopt) ADOPT=1 ;;
+    --port) [ "$#" -ge 2 ] || wt_die "--port needs a port number." 2; PORT="$2"; shift ;;
+    --port=*) PORT="${1#--port=}" ;;
+    --dry-run) DRY_RUN=1 ;;
+    -h|--help) wt_usage "$WT_SELF"; exit 0 ;;
+    *) wt_die "unknown argument '$1' (see --help)." 2 ;;
+  esac
+  shift
+done
+if [ -n "$PORT" ] && [ "$MODE" != preview ]; then wt_die "--port names a preview's port; pass it with --preview." 2; fi
+
+# Everything that can be refused without a database is refused before one.
+wt_locate_roots || wt_die "not inside a git worktree."
+wt_load_config
+wt_check_env_config
+PORT="${PORT:-$WT_PREVIEW_PORT}"
+wt_check_port "$PORT"
+[ "$WT_ROOT" != "$MAIN_ROOT" ] || wt_die "REFUSED: this is the main checkout, which keeps the shared database ('$WT_DB_MAIN'). Run this in a linked worktree." 2
+
+BASENAME="$(basename "$WT_ROOT")"
+WT_DB="$(wt_db_for_path "$WT_ROOT")" || wt_die "derived an empty name from worktree '$BASENAME'." 2
+wt_check_db_name "$WT_DB" "$BASENAME"
+wt_is_droppable_name "$WT_DB" || exit 3
+MAIN_ENV="$MAIN_ROOT/$WT_ENV_FILE"
+[ -f "$MAIN_ENV" ] || wt_die "the main env file '$MAIN_ENV' does not exist; every clone's file starts from it."
+wt_connection
+
+echo "→ wt-db-init: worktree '$BASENAME' → $WT_DB"
+if [ "$DRY_RUN" -eq 1 ]; then
+  echo "  DRY RUN: no database contacted, nothing written. Would:"
+  [ -z "$WT_INIT_PRE_CMD" ] || echo "    run    $WT_INIT_PRE_CMD"
+  echo "    check  ${WT_DISK_FLOOR_GIB} GiB free"
+  echo "    clone  $WT_DB_TEMPLATE → $WT_DB (or skip it, if it is already this tree's)"
+  echo "    write  $WT_ROOT/$WT_ENV_FILE (mode $MODE, pool $POOL; keys owned: $(wt_env_set_lines "" "$MODE" "$POOL" "$PORT" | sed 's/=.*//' | tr '\n' ' '))"
+  exit 0
+fi
+
+wt_disk_gate "$WT_ROOT" || exit 1
+if [ -n "$WT_INIT_PRE_CMD" ]; then
+  (cd "$WT_ROOT" && bash -eo pipefail -c "$WT_INIT_PRE_CMD") ||
+    echo "  ! WT_INIT_PRE_CMD failed; continuing with the database." >&2
+fi
+wt_find_psql
+
+OWNER_FILE="$(git rev-parse --absolute-git-dir)/wt-db-owner"
+stamp_owner() {
+  local token
+  token="$(wt_new_token)"
+  wt_sql "$WT_DB_MAINT" "COMMENT ON DATABASE $WT_DB IS $(wt_sql_quote "$(wt_owner_marker "$token" "$WT_ROOT")");" >/dev/null
+  printf '%s\n' "$token" > "$OWNER_FILE"
+}
+refuse_owner() { # <verdict>
+  {
+    echo "REFUSED: $WT_DB already exists and is not this worktree's ($1)."
+    echo "  It belongs to a tree that had this name before, or predates owner markers."
+    echo "  Skipping would hand this tree its data. Nothing was dropped. The cure:"
+    echo "    wt-db-cleanup --yes && wt-db-init"
+    if [ "$1" = UNMARKED ]; then
+      echo "  If THIS tree created it and you mean to keep it:  wt-db-init --adopt"
+    fi
+  } >&2
+  exit 1
+}
+
+PROVISIONED=0
+EXISTS=0
+wt_db_exists "$WT_DB" || EXISTS=$?
+case "$EXISTS" in
+  0)
+    COMMENT="$(wt_db_comment "$WT_DB")"
+    TOKEN=""
+    if [ -f "$OWNER_FILE" ]; then TOKEN="$(tr -d '[:space:]' < "$OWNER_FILE")"; fi
+    VERDICT="$(wt_owner_verdict "$COMMENT" "$TOKEN")"
+    case "$VERDICT" in
+      SAME) echo "  • $WT_DB already exists and is this tree's → clone skipped." ;;
+      UNMARKED)
+        [ "$ADOPT" -eq 1 ] || refuse_owner UNMARKED
+        stamp_owner
+        echo "  • $WT_DB carried no owner marker → ADOPTED as this tree's." ;;
+      *) refuse_owner FOREIGN ;;
+    esac ;;
+  1)
+    wt_clonable_gate "$WT_DB_TEMPLATE" || exit 1
+    echo "  • cloning $WT_DB_TEMPLATE → $WT_DB …"
+    wt_sql "$WT_DB_MAINT" "CREATE DATABASE $WT_DB TEMPLATE $WT_DB_TEMPLATE;" >/dev/null
+    stamp_owner
+    PROVISIONED=1 ;;
+  *) wt_die "could not ask the server whether $WT_DB exists. Nothing was created." ;;
+esac
+
+wt_write_env "$MAIN_ENV" "$WT_ROOT/$WT_ENV_FILE" "$(wt_url_for_db "$WT_DB")" "$MODE" "$POOL" "$PORT"
+
+if [ "$PROVISIONED" -eq 1 ]; then
+  echo "✓ provisioned $WT_DB"
+else
+  echo "✓ $WT_DB was already here"
+fi
+echo "  env file: $WT_ROOT/$WT_ENV_FILE (mode $MODE, pool $POOL)"
+echo "  A migration reset here only wipes $WT_DB. Drop it when done: wt-db-cleanup --yes"

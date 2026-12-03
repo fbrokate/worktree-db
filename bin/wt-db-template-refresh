@@ -1,0 +1,193 @@
+#!/usr/bin/env bash
+# wt-db-template-refresh: (re)build the golden database every worktree clones.
+#
+# Run it once at setup, and after each migration lands on the base branch. The
+# build happens beside the golden and is swapped in only when its checks hold, so
+# a failed build never leaves a half-built golden behind:
+#   0. gates: HEAD is the fetched base branch, clean tree, no conflicting pin
+#   1. drop a leftover <template>_next, create an empty one
+#   2. WT_TEMPLATE_PRE_CMD, WT_TEMPLATE_MIGRATE_CMD, WT_TEMPLATE_SEED_CMD,
+#      WT_TEMPLATE_SQL (as the admin role), WT_TEMPLATE_POST_CMD
+#   3. WT_TEMPLATE_CHECKS: the seed's own counts
+#   4. IS_TEMPLATE true and the completion marker wt-db-init requires
+#   5. the swap, one transaction: golden → _prev, _next → golden
+#
+# Each command runs in the worktree root with WT_DB_URL_KEY and every
+# WT_ENV_DERIVED_URLS key exported as the BUILD database's URL (dotenv-style
+# loaders do not override an exported variable), the WT_ENV_FORCE and WT_ENV_PIN
+# pairs exported, and WT_TARGET_DB, WT_TARGET_URL and WT_MAIN_ENV set.
+#
+# Usage: wt-db-template-refresh [--scratch NAME] [--dry-run]
+#   --scratch NAME  build NAME (a <prefix> name) from any branch instead of the
+#                   golden; the base-branch gate is skipped, the checks are not
+#   --dry-run       print the plan; contact no database and no remote
+#   -h, --help
+set -euo pipefail
+
+# Find lib/ through any symlink, so bin/ can be linked onto PATH.
+WT_SELF="${BASH_SOURCE[0]}"
+while [ -L "$WT_SELF" ]; do
+  WT_LINK="$(readlink "$WT_SELF")"
+  case "$WT_LINK" in /*) WT_SELF="$WT_LINK" ;; *) WT_SELF="$(dirname "$WT_SELF")/$WT_LINK" ;; esac
+done
+WT_LIB="$(cd "$(dirname "$WT_SELF")/../lib" && pwd -P)"
+# shellcheck source=lib/common.sh
+. "$WT_LIB/common.sh"
+# shellcheck source=lib/env.sh
+. "$WT_LIB/env.sh"
+# shellcheck source=lib/gates.sh
+. "$WT_LIB/gates.sh"
+
+SCRATCH=""
+DRY_RUN=0
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --scratch) [ "$#" -ge 2 ] || wt_die "--scratch needs a database name." 2; SCRATCH="$2"; shift ;;
+    --dry-run) DRY_RUN=1 ;;
+    -h|--help) wt_usage "$WT_SELF"; exit 0 ;;
+    *) wt_die "unknown argument '$1' (see --help)." 2 ;;
+  esac
+  shift
+done
+
+wt_locate_roots || wt_die "not inside a git worktree."
+cd "$WT_ROOT"
+wt_load_config
+wt_check_env_config
+[ -n "$WT_TEMPLATE_MIGRATE_CMD" ] || wt_die "WT_TEMPLATE_MIGRATE_CMD is empty: a golden nothing migrated is an empty database." 2
+
+TEMPLATE="$WT_DB_TEMPLATE"
+if [ -n "$SCRATCH" ]; then
+  wt_is_droppable_name "$SCRATCH" || exit 3
+  [ "${#SCRATCH}" -le 58 ] || wt_die "--scratch '$SCRATCH' is longer than 58 characters." 2
+  TEMPLATE="$SCRATCH"
+fi
+NEXT="${TEMPLATE}_next"
+PREV="${TEMPLATE}_prev"
+if [ -n "$SCRATCH" ]; then
+  # A scratch build must not land on, or retire, a live worktree's clone.
+  LIVE="$(wt_live_dbs)" || wt_die "'git worktree list' could not be read, so the live set is unknown."
+  for n in "$TEMPLATE" "$NEXT" "$PREV"; do
+    case "$WT_NL$LIVE$WT_NL" in
+      *"$WT_NL$n$WT_NL"*) echo "REFUSED: '$n' is a live worktree's database." >&2; exit 3 ;;
+    esac
+  done
+fi
+wt_connection
+BUILD_URL="$(wt_url_for_db "$NEXT")"
+
+echo "→ wt-db-template-refresh: $TEMPLATE"
+if [ "$DRY_RUN" -eq 1 ]; then
+  echo "  DRY RUN: no database and no remote contacted. Would:"
+  if [ -n "$SCRATCH" ]; then
+    echo "    skip     the base-branch gate (--scratch)"
+  else
+    echo "    require  HEAD = $WT_BASE_REMOTE/$WT_BASE_BRANCH (fetched) and a clean tree"
+  fi
+  echo "    create   $NEXT (dropping a leftover one)"
+  [ -z "$WT_TEMPLATE_PRE_CMD" ]    || echo "    pre      $WT_TEMPLATE_PRE_CMD"
+  echo "    migrate  $WT_TEMPLATE_MIGRATE_CMD"
+  [ -z "$WT_TEMPLATE_SEED_CMD" ]   || echo "    seed     $WT_TEMPLATE_SEED_CMD"
+  [ -z "$WT_TEMPLATE_SQL" ]        || echo "    sql      $WT_TEMPLATE_SQL"
+  [ -z "$WT_TEMPLATE_POST_CMD" ]   || echo "    post     $WT_TEMPLATE_POST_CMD"
+  echo "    check    ${WT_TEMPLATE_CHECKS:-(none: set WT_TEMPLATE_CHECKS)}"
+  [ -z "$WT_TEMPLATE_STATUS_CMD" ] || echo "    status   $WT_TEMPLATE_STATUS_CMD (a warning only)"
+  echo "    swap     $TEMPLATE → $PREV, $NEXT → $TEMPLATE (one transaction)"
+  exit 0
+fi
+
+if [ -z "$SCRATCH" ]; then wt_preflight_gate "$WT_ROOT" || exit 1; fi
+wt_pin_gate || exit 1
+for f in "$WT_TEMPLATE_SQL" "$WT_TEMPLATE_CHECKS"; do
+  if [ -n "$f" ] && [ ! -r "$f" ]; then wt_die "'$f' cannot be read from $WT_ROOT. Nothing was created or dropped." 2; fi
+done
+wt_disk_gate "$WT_ROOT" || exit 1
+wt_find_psql
+
+# Drop a build-side database (never the golden): clear IS_TEMPLATE, since a
+# template cannot be dropped, and disconnect whoever is still attached.
+discard_db() {
+  local exists=0
+  wt_db_exists "$1" || exists=$?
+  case "$exists" in
+    0) ;;
+    1) return 0 ;;
+    *) wt_die "could not ask the server whether $1 exists." ;;
+  esac
+  wt_sql "$WT_DB_MAINT" "ALTER DATABASE $1 IS_TEMPLATE false;" >/dev/null
+  disconnect "$1"
+  wt_sql "$WT_DB_MAINT" "DROP DATABASE $1;" >/dev/null
+}
+disconnect() {
+  wt_sql "$WT_DB_MAINT" "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $(wt_sql_quote "$1") AND pid <> pg_backend_pid();" >/dev/null
+}
+
+echo "  • creating an empty $NEXT …"
+discard_db "$NEXT"
+wt_sql "$WT_DB_MAINT" "CREATE DATABASE $NEXT;" >/dev/null
+
+# Every connection string the seed could read points at the build. Overriding one
+# alone once sent a seed's writes into the caller's own clone.
+export "$WT_DB_URL_KEY=$BUILD_URL"
+while IFS= read -r pair; do
+  [ -n "$pair" ] || continue
+  export "${pair%%=*}=$BUILD_URL"
+done <<PAIRS
+$(wt_pairs "$WT_ENV_DERIVED_URLS")
+PAIRS
+while IFS= read -r pair; do
+  [ -n "$pair" ] || continue
+  export "${pair%%=*}=${pair#*=}"
+done <<PAIRS
+$(wt_pairs "$WT_ENV_FORCE"; wt_pairs "$WT_ENV_PIN")
+PAIRS
+export WT_TARGET_DB="$NEXT" WT_TARGET_URL="$BUILD_URL" WT_MAIN_ENV="$MAIN_ROOT/$WT_ENV_FILE"
+
+run_step() { # <label> <command>
+  [ -n "$2" ] || return 0
+  echo "  • $1: $2"
+  bash -eo pipefail -c "$2" </dev/null || wt_die "the $1 step failed. The current golden is untouched; $NEXT is left for inspection."
+}
+run_step pre "$WT_TEMPLATE_PRE_CMD"
+run_step migrate "$WT_TEMPLATE_MIGRATE_CMD"
+run_step seed "$WT_TEMPLATE_SEED_CMD"
+if [ -n "$WT_TEMPLATE_SQL" ]; then
+  echo "  • sql: $WT_TEMPLATE_SQL"
+  wt_sql_file "$NEXT" "$WT_TEMPLATE_SQL" >/dev/null || wt_die "$WT_TEMPLATE_SQL failed. The current golden is untouched."
+fi
+run_step post "$WT_TEMPLATE_POST_CMD"
+
+if [ -n "$WT_TEMPLATE_CHECKS" ]; then
+  wt_checks_gate "$NEXT" "$WT_TEMPLATE_CHECKS" || exit 1
+fi
+if [ -n "$WT_TEMPLATE_STATUS_CMD" ]; then
+  if bash -eo pipefail -c "$WT_TEMPLATE_STATUS_CMD" </dev/null; then
+    echo "  ✓ status: current."
+  else
+    echo "  ⚠ DRIFT WARNING: '$WT_TEMPLATE_STATUS_CMD' says the build is not current." >&2
+  fi
+fi
+
+BUILT_FROM="$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
+wt_sql "$WT_DB_MAINT" "ALTER DATABASE $NEXT IS_TEMPLATE true;" >/dev/null
+wt_sql "$WT_DB_MAINT" "COMMENT ON DATABASE $NEXT IS $(wt_sql_quote "$WT_GOLDEN_MARKER head=$BUILT_FROM built=$(date -u +%Y-%m-%dT%H:%M:%SZ)");" >/dev/null
+
+# The swap. psql runs a multi-statement string as one transaction, so a failure
+# rolls both renames back and the current golden stays. A rename needs no open
+# connection on either side.
+echo "  • swapping $NEXT in as $TEMPLATE …"
+discard_db "$PREV"
+disconnect "$NEXT"
+EXISTS=0
+wt_db_exists "$TEMPLATE" || EXISTS=$?
+case "$EXISTS" in
+  0)
+    disconnect "$TEMPLATE"
+    wt_sql "$WT_DB_MAINT" "ALTER DATABASE $TEMPLATE RENAME TO $PREV; ALTER DATABASE $NEXT RENAME TO $TEMPLATE;" >/dev/null
+    # The retired golden is kept for inspection, but nothing may clone it.
+    wt_sql "$WT_DB_MAINT" "ALTER DATABASE $PREV IS_TEMPLATE false;" >/dev/null
+    wt_sql "$WT_DB_MAINT" "COMMENT ON DATABASE $PREV IS 'wt-db-golden:retired by $BUILT_FROM';" >/dev/null ;;
+  1) wt_sql "$WT_DB_MAINT" "ALTER DATABASE $NEXT RENAME TO $TEMPLATE;" >/dev/null ;;
+  *) wt_die "could not ask the server whether $TEMPLATE exists. $NEXT is complete; re-run to swap it in." ;;
+esac
+echo "✓ $TEMPLATE rebuilt from $BUILT_FROM. Worktrees clone it with: wt-db-init"

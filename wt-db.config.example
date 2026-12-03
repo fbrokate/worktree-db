@@ -1,0 +1,138 @@
+# wt-db.config: copy to your repository root and edit.
+#
+# Looked up as $WT_DB_CONFIG, then <worktree>/wt-db.config, then
+# <main checkout>/wt-db.config. The file is parsed, never executed: KEY=VALUE
+# lines, `#` comments, one optional pair of quotes. A variable already in the
+# environment wins over the file. An unknown key is an error.
+# Every value below is the default, so a commented-out line changes nothing.
+# The *_CMD values are shell commands, run by the command that names them.
+
+# ── Names ────────────────────────────────────────────────────────────────────
+# A clone is <prefix><slug of the worktree's directory name>. 4-32 characters of
+# [a-z0-9_], ending in '_'. Nothing outside the prefix is ever dropped, and no
+# protected name may start with it. Give each project its own prefix.
+#WT_DB_PREFIX=app_wt_
+
+# The golden template. <template>_next and <template>_prev are its build sides.
+#WT_DB_TEMPLATE=app_template
+
+# The shared dev database: never cloned into, never dropped, nor its shadow.
+#WT_DB_MAIN=app_dev
+
+# The database administrative SQL connects to.
+#WT_DB_MAINT=postgres
+
+# More names no flag may ever drop, space separated.
+#WT_DB_PROTECTED=
+
+# A clone's shadow companion (some migration tools keep one); dropped with it.
+#WT_DB_SHADOW_SUFFIX=_shadow
+
+# ── The server ───────────────────────────────────────────────────────────────
+# Admin URL; empty means WT_DB_URL_KEY in the main checkout's env file. The role
+# needs CREATEDB. Percent-encode '@' and '/' in the password.
+#WT_DB_ADMIN_URL=
+
+# Only these hosts are accepted (a unix socket always is).
+#WT_DB_ALLOWED_HOSTS="localhost 127.0.0.1 ::1"
+
+# psql to use; empty means: on PATH, Homebrew's libpq, else inside a container.
+#WT_PSQL=
+
+# The container to run psql in when the machine has none; empty means the one
+# publishing the URL's port.
+#WT_PG_CONTAINER=
+
+# Refuse to create a database with less than this free on the worktree's volume.
+#WT_DISK_FLOOR_GIB=10
+
+# ── The per-worktree env file ────────────────────────────────────────────────
+# Its name, in the main checkout (the source) and in each worktree.
+#WT_ENV_FILE=.env
+
+# The key that holds the database URL.
+#WT_DB_URL_KEY=DATABASE_URL
+
+# The connection cap forced into every clone's env, over whatever the main file
+# says; --prod-server writes the second value. Empty WT_POOL_KEY turns it off.
+#WT_POOL_KEY=DB_POOL_MAX
+#WT_POOL_MAX=5
+#WT_POOL_MAX_PROD=20
+
+# KEY=VALUE pairs separated by ';', forced in every mode.
+#WT_ENV_FORCE=
+
+# Pairs forced in the default mode and REMOVED in --preview: what makes test runs
+# deterministic (a fixed clock, its time zone) and a server someone looks at wrong.
+# Example: WT_ENV_PIN="APP_NOW=2026-01-01T12:00:00.000Z;TZ=UTC"
+#WT_ENV_PIN=
+
+# Keys never inherited from the main file, space separated.
+#WT_ENV_DROP=SHADOW_DATABASE_URL
+
+# Pairs appended only when the key is still absent (local-only dev keys).
+#WT_ENV_DEFAULTS=
+
+# Further URLs to the SAME database under other roles: KEY=user:password pairs.
+# Example: WT_ENV_DERIVED_URLS="APP_DATABASE_URL=app:app_local;JOBS_DATABASE_URL=jobs:jobs_local"
+#WT_ENV_DERIVED_URLS=
+
+# --preview sets this key to http://localhost:<port>. Empty turns it off.
+#WT_PREVIEW_URL_KEY=PUBLIC_URL
+#WT_PREVIEW_PORT=3000
+
+# Run in the worktree before its database is made (e.g. install dependencies).
+# A failure is a warning.
+#WT_INIT_PRE_CMD=
+
+# ── The golden ───────────────────────────────────────────────────────────────
+# The golden is built only from a clean checkout of this branch, freshly fetched.
+#WT_BASE_REMOTE=origin
+#WT_BASE_BRANCH=main
+
+# Regenerate clients and the like, migrate (required), seed, finish. Use the
+# migration command that only applies, never the one that may reset.
+# Example (Prisma):  WT_TEMPLATE_PRE_CMD="npx prisma generate"
+#                    WT_TEMPLATE_MIGRATE_CMD="npx prisma migrate deploy"
+#                    WT_TEMPLATE_SEED_CMD="npm run db:seed"
+#                    WT_TEMPLATE_STATUS_CMD="npx prisma migrate status"
+# Example (Rails):   WT_TEMPLATE_MIGRATE_CMD="bin/rails db:migrate"
+#                    WT_TEMPLATE_SEED_CMD="bin/rails db:seed"
+#WT_TEMPLATE_PRE_CMD=
+#WT_TEMPLATE_MIGRATE_CMD=
+#WT_TEMPLATE_SEED_CMD=
+#WT_TEMPLATE_POST_CMD=
+
+# A SQL file run as the admin role after the seed (grants: clones inherit them).
+#WT_TEMPLATE_SQL=
+
+# The seed's own counts, one per line:   label :: = value :: SQL   or   :: > N ::
+# A miss refuses the swap. Example line:
+#   users :: = 10 :: SELECT count(*) FROM users
+#WT_TEMPLATE_CHECKS=
+
+# A drift check; a failure is a warning.
+#WT_TEMPLATE_STATUS_CMD=
+
+# ── Teardown and the reaper ──────────────────────────────────────────────────
+# Build output a tree must remove before its own teardown, space separated. The
+# reaper keeps a tree that still holds one. Example: WT_BUILD_DIRS=".next dist"
+#WT_BUILD_DIRS=
+
+#WT_REAP_MIN_AGE_HOURS=24
+#WT_REAP_ARCHIVE_PREFIX=refs/archive/worktrees/
+
+# What each harmless-dirt flag recognises (wt-reap --help).
+#WT_REAP_LOGS_GLOB=*-logs
+#WT_REAP_GENERATED_DIRS=src/generated
+#WT_REAP_REPORT_GLOBS="test-results* playwright-report* .playwright-state*"
+#WT_REAP_ENV_BACKUP_SUFFIXES="bak golden copied pinned"
+#WT_REAP_AGENTS_BEGIN="<!-- BEGIN:nextjs-agent-rules -->"
+#WT_REAP_AGENTS_END="<!-- END:nextjs-agent-rules -->"
+#WT_REAP_LAUNCH_JSON=.claude/launch.json
+
+# An ignored top-level directory whose matching files must already be, byte for
+# byte, under the archive path on the base branch before the tree may be reaped.
+#WT_REAP_RECORDS_DIR=
+#WT_REAP_RECORDS_GLOBS="*.md *.txt"
+#WT_REAP_RECORDS_ARCHIVE=

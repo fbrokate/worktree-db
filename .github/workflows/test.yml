@@ -1,0 +1,26 @@
+name: test
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: shellcheck -S style bin/* lib/*.sh test/*.sh test/fakes/git
+      - run: sudo apt-get update -q && sudo apt-get install -yq lsof postgresql-client
+      - run: test/run.sh
+        env:
+          DB_URL: postgresql://postgres:postgres@localhost:5432/postgres

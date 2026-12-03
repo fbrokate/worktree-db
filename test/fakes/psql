@@ -1,0 +1,66 @@
+#!/usr/bin/env python3
+"""A fake psql over a state file. It understands exactly the statements the
+commands send; anything else is an error, so a new statement cannot pass unseen."""
+import os
+import re
+import sys
+
+args = sys.argv[1:]
+sql = args[args.index("-tAc") + 1]
+uri = args[args.index("-d") + 1]
+with open(os.environ["FAKE_SQL_LOG"], "a") as f:
+    f.write("%s :: %s\n" % (uri, sql))
+if os.environ.get("FAKE_DOWN"):
+    sys.exit("psql: connection refused")
+
+path = os.environ["FAKE_DBS"]
+dbs = {}
+with open(path) as f:
+    for line in f:
+        name, tpl, conns, comment = line.rstrip("\n").split("|", 3)
+        dbs[name] = [tpl, conns, comment]
+
+
+def lit(s):
+    return s.replace("''", "'")
+
+
+def save():
+    with open(path, "w") as f:
+        for n, (t, c, m) in dbs.items():
+            f.write("%s|%s|%s|%s\n" % (n, t, c, m))
+
+
+m = re.search(r"datname = '((?:[^']|'')*)'", sql)
+name = lit(m.group(1)) if m else None
+if sql.startswith("SELECT count(*) FROM pg_database"):
+    print(1 if name in dbs else 0)
+elif sql.startswith("SELECT count(*) FROM pg_stat_activity"):
+    print(dbs.get(name, ["", "0", ""])[1])
+elif sql.startswith("SELECT datistemplate::text"):
+    if name in dbs:
+        print("%s|%s" % (dbs[name][0], dbs[name][2]))
+elif sql.startswith("SELECT coalesce(shobj_description"):
+    if name in dbs:
+        print(dbs[name][2])
+elif sql.startswith("SELECT datname FROM pg_database WHERE left"):
+    prefix = re.search(r"= '([^']*)' ORDER", sql).group(1)
+    print("\n".join(sorted(n for n in dbs if n.startswith(prefix))))
+elif sql.startswith("DROP DATABASE IF EXISTS "):
+    target = sql[len("DROP DATABASE IF EXISTS "):-1]
+    if target in os.environ.get("FAKE_DROP_FAILS", "").split():
+        sys.exit('ERROR:  database "%s" is being accessed by other users' % target)
+    dbs.pop(target, None)
+    save()
+elif sql.startswith("CREATE DATABASE "):
+    new, tpl = re.match(r"CREATE DATABASE (\S+) TEMPLATE (\S+);", sql).groups()
+    dbs[new] = ["false", "0", ""]
+    save()
+elif sql.startswith("COMMENT ON DATABASE "):
+    db, text = re.match(r"COMMENT ON DATABASE (\S+) IS '(.*)';$", sql).groups()
+    dbs[db][2] = lit(text)
+    save()
+elif sql in os.environ.get("FAKE_ANSWERS", ""):
+    print(dict(p.split("=>") for p in os.environ["FAKE_ANSWERS"].split(";;"))[sql])
+else:
+    sys.exit("fake psql: unexpected statement: " + sql)

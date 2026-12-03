@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+# wt-db-env: write this worktree's env file. No database is contacted.
+#
+# The file is the main checkout's env file with this worktree's own database URL,
+# pool cap and pins forced on top (lib/env.sh states the rules). wt-db-init calls
+# the same writer; run this one to rewrite the file after a config change.
+#
+# Usage: wt-db-env [--preview [--port N]] [--prod-server] [--out FILE] [--dry-run]
+#   --preview      a worktree whose server a person looks at: the WT_ENV_PIN keys
+#                  are removed, and WT_PREVIEW_URL_KEY is set to its local origin
+#   --port N       the preview's port (default WT_PREVIEW_PORT); needs --preview
+#   --prod-server  use WT_POOL_MAX_PROD instead of WT_POOL_MAX
+#   --out FILE     write there instead of <worktree>/<WT_ENV_FILE>
+#   --dry-run      print the resulting key names (never a value); write nothing
+#   -h, --help
+set -euo pipefail
+
+# Find lib/ through any symlink, so bin/ can be linked onto PATH.
+WT_SELF="${BASH_SOURCE[0]}"
+while [ -L "$WT_SELF" ]; do
+  WT_LINK="$(readlink "$WT_SELF")"
+  case "$WT_LINK" in /*) WT_SELF="$WT_LINK" ;; *) WT_SELF="$(dirname "$WT_SELF")/$WT_LINK" ;; esac
+done
+WT_LIB="$(cd "$(dirname "$WT_SELF")/../lib" && pwd -P)"
+# shellcheck source=lib/common.sh
+. "$WT_LIB/common.sh"
+# shellcheck source=lib/env.sh
+. "$WT_LIB/env.sh"
+
+MODE=default
+POOL=dev
+PORT=""
+OUT=""
+DRY_RUN=0
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --preview) MODE=preview ;;
+    --prod-server) POOL=prod ;;
+    --port) [ "$#" -ge 2 ] || wt_die "--port needs a port number." 2; PORT="$2"; shift ;;
+    --port=*) PORT="${1#--port=}" ;;
+    --out) [ "$#" -ge 2 ] || wt_die "--out needs a file." 2; OUT="$2"; shift ;;
+    --dry-run) DRY_RUN=1 ;;
+    -h|--help) wt_usage "$WT_SELF"; exit 0 ;;
+    *) wt_die "unknown argument '$1' (see --help)." 2 ;;
+  esac
+  shift
+done
+if [ -n "$PORT" ] && [ "$MODE" != preview ]; then wt_die "--port names a preview's port; pass it with --preview." 2; fi
+
+wt_locate_roots || wt_die "not inside a git worktree."
+wt_load_config
+wt_check_env_config
+PORT="${PORT:-$WT_PREVIEW_PORT}"
+wt_check_port "$PORT"
+[ "$WT_ROOT" != "$MAIN_ROOT" ] || wt_die "REFUSED: this is the main checkout; its env file is the source every clone copies." 2
+
+BASENAME="$(basename "$WT_ROOT")"
+WT_DB="$(wt_db_for_path "$WT_ROOT")" || wt_die "derived an empty name from worktree '$BASENAME'." 2
+wt_check_db_name "$WT_DB" "$BASENAME"
+wt_connection
+OUT="${OUT:-$WT_ROOT/$WT_ENV_FILE}"
+
+if [ "$DRY_RUN" -eq 1 ]; then
+  TMP_DIR="$(umask 077; mktemp -d)"
+  trap 'rm -rf "$TMP_DIR"' EXIT
+  if [ -f "$OUT" ]; then cp "$OUT" "$TMP_DIR/env"; fi
+  wt_write_env "$MAIN_ROOT/$WT_ENV_FILE" "$TMP_DIR/env" "$(wt_url_for_db "$WT_DB")" "$MODE" "$POOL" "$PORT"
+  echo "DRY RUN: would write $OUT for $WT_DB (mode $MODE, pool $POOL) with these keys:"
+  wt_env_keys "$TMP_DIR/env" | sed 's/^/  /'
+  exit 0
+fi
+
+wt_write_env "$MAIN_ROOT/$WT_ENV_FILE" "$OUT" "$(wt_url_for_db "$WT_DB")" "$MODE" "$POOL" "$PORT"
+echo "✓ wrote $OUT for $WT_DB (mode $MODE, pool $POOL)."

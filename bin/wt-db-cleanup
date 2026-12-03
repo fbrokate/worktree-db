@@ -1,0 +1,225 @@
+#!/usr/bin/env bash
+# wt-db-cleanup: drop this worktree's database, or every database whose worktree
+# is gone. DRY RUN unless you pass --yes.
+#
+# Usage: wt-db-cleanup [--orphans | --db NAME ...] [--yes]
+#   (no mode)   this worktree's pair: <prefix><slug> and its shadow companion
+#   --db NAME   one named pair; repeatable
+#   --orphans   every <prefix>* database with no worktree in 'git worktree list'
+#   --yes, -y   execute; without it the plan is printed and nothing is dropped
+#   --dry-run   the default, spelled out
+#   -h, --help
+#
+# A script that can drop the shared dev database is worse than no script, so
+# every drop passes these gates:
+#   NAME        must match ^<prefix>[a-z0-9_]+$ and must not be a protected name:
+#               postgres, template0/1, the main database and its shadow, the
+#               maintenance database, the golden with its _next and _prev, and
+#               WT_DB_PROTECTED. No flag overrides this.
+#   LIVE        --orphans keeps a database whose worktree is still listed. If the
+#               list cannot be read, nothing is an orphan and the run is refused.
+#   OWNER       --orphans keeps a database whose owner path still exists on disk
+#               (a worktree of another clone of the repository).
+#   CONNECTION  a database with an open connection is kept and reported. Backends
+#               are never terminated.
+#   BUILD       with WT_BUILD_DIRS set, a tree's own teardown is refused while it
+#               still holds one (exit 4).
+#
+# Exit: 0 done · 1 a drop failed or the server could not be asked · 2 usage or
+# configuration · 3 a name was refused · 4 build output present.
+set -euo pipefail
+
+# Find lib/ through any symlink, so bin/ can be linked onto PATH.
+WT_SELF="${BASH_SOURCE[0]}"
+while [ -L "$WT_SELF" ]; do
+  WT_LINK="$(readlink "$WT_SELF")"
+  case "$WT_LINK" in /*) WT_SELF="$WT_LINK" ;; *) WT_SELF="$(dirname "$WT_SELF")/$WT_LINK" ;; esac
+done
+WT_LIB="$(cd "$(dirname "$WT_SELF")/../lib" && pwd -P)"
+# shellcheck source=lib/common.sh
+. "$WT_LIB/common.sh"
+# shellcheck source=lib/owner.sh
+. "$WT_LIB/owner.sh"
+
+MODE=self
+ASSUME_YES=0
+DRY_FLAG=0
+NAMES=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --orphans) [ "$MODE" != explicit ] || wt_die "--orphans and --db are different modes; pass one." 2; MODE=orphans ;;
+    --db)
+      [ "$#" -ge 2 ] || wt_die "--db needs a database name." 2
+      [ "$MODE" != orphans ] || wt_die "--orphans and --db are different modes; pass one." 2
+      MODE=explicit
+      NAMES="$NAMES$2$WT_NL"
+      shift ;;
+    --yes|-y) ASSUME_YES=1 ;;
+    --dry-run) DRY_FLAG=1 ;;
+    -h|--help) wt_usage "$WT_SELF"; exit 0 ;;
+    *) wt_die "unknown argument '$1' (see --help). Only the literal --yes executes." 2 ;;
+  esac
+  shift
+done
+if [ "$ASSUME_YES" -eq 1 ] && [ "$DRY_FLAG" -eq 1 ]; then wt_die "--yes and --dry-run contradict each other." 2; fi
+DRY_RUN=$((1 - ASSUME_YES))
+
+wt_locate_roots || wt_die "not inside a git worktree."
+wt_load_config
+
+if [ "$MODE" = self ]; then
+  for d in $WT_BUILD_DIRS; do
+    if [ -e "$WT_ROOT/$d" ]; then
+      echo "REFUSED: this worktree still holds $d/. Remove it first (rm -rf '$WT_ROOT/$d'), then re-run. Nothing was dropped." >&2
+      exit 4
+    fi
+  done
+fi
+
+LIVE="$(wt_live_dbs)" || wt_die "'git worktree list' could not be read, so the live set is unknown. Nothing was dropped."
+is_live() {
+  case "$WT_NL$LIVE$WT_NL" in *"$WT_NL$1$WT_NL"*) return 0 ;; esac
+  return 1
+}
+
+DROPPED=0
+KEPT=0
+ABSENT=0
+REFUSED=0
+FAILED=0
+CONNECTED=0
+
+connect_once() {
+  [ "$CONNECTED" -eq 0 ] || return 0
+  wt_connection
+  wt_find_psql
+  CONNECTED=1
+}
+
+# The one drop path. The name gate runs before anything is asked of a server.
+drop_db() {
+  local name="$1" exists=0 conns
+  if ! wt_is_droppable_name "$name"; then
+    REFUSED=$((REFUSED + 1))
+    return 0
+  fi
+  connect_once
+  wt_db_exists "$name" || exists=$?
+  case "$exists" in
+    0) ;;
+    1) echo "  • $name: not there"; ABSENT=$((ABSENT + 1)); return 0 ;;
+    *) echo "  • $name: FAILED, the server could not be asked" >&2; FAILED=$((FAILED + 1)); return 0 ;;
+  esac
+  conns="$(wt_sql "$WT_DB_MAINT" "SELECT count(*) FROM pg_stat_activity WHERE datname = $(wt_sql_quote "$name");")" || conns="?"
+  if [ "$conns" != 0 ]; then
+    echo "  • $name: KEPT, $conns open connection(s); something is using it"
+    KEPT=$((KEPT + 1))
+    return 0
+  fi
+  if [ "$DRY_RUN" -eq 1 ]; then
+    echo "  • $name: would drop"
+    return 0
+  fi
+  # No FORCE: if a connection opened since the check, the server refuses.
+  if wt_sql "$WT_DB_MAINT" "DROP DATABASE IF EXISTS $name;" >/dev/null; then
+    echo "  • $name: dropped"
+    DROPPED=$((DROPPED + 1))
+  else
+    echo "  • $name: FAILED to drop" >&2
+    FAILED=$((FAILED + 1))
+  fi
+}
+
+# A base and its shadow companion. A companion name a live worktree derives as
+# its OWN database is that tree's, not ours.
+drop_pair() {
+  local base="$1"
+  base="${base%"$WT_DB_SHADOW_SUFFIX"}"
+  drop_db "$base"
+  if wt_is_droppable_name "$base" 2>/dev/null; then
+    if is_live "$base$WT_DB_SHADOW_SUFFIX"; then
+      echo "  • $base$WT_DB_SHADOW_SUFFIX: KEPT, it is a live worktree's own database"
+      KEPT=$((KEPT + 1))
+    else
+      drop_db "$base$WT_DB_SHADOW_SUFFIX"
+    fi
+  fi
+}
+
+echo "→ wt-db-cleanup (mode $MODE, prefix $WT_DB_PREFIX)"
+[ "$DRY_RUN" -eq 0 ] || echo "  DRY RUN: nothing will be dropped. Re-run with --yes to execute."
+
+case "$MODE" in
+  self)
+    WT_DB="$(wt_db_for_path "$WT_ROOT")" || wt_die "derived an empty name from worktree '$(basename "$WT_ROOT")'." 2
+    wt_check_db_name "$WT_DB" "$(basename "$WT_ROOT")"
+    if [ "$(printf '%s\n' "$LIVE" | grep -cxF "$WT_DB")" -gt 1 ]; then
+      echo "REFUSED: another live worktree also derives '$WT_DB'. Rename one of the directories; nothing was dropped." >&2
+      exit 3
+    fi
+    drop_pair "$WT_DB"
+    if [ "$DROPPED" -gt 0 ]; then
+      echo "  NOTE: $WT_ROOT/$WT_ENV_FILE still points at $WT_DB. Run wt-db-init again, or remove the worktree."
+    fi ;;
+
+  explicit)
+    while IFS= read -r name; do
+      [ -n "$name" ] || continue
+      drop_pair "$name"
+    done <<LIST
+$NAMES
+LIST
+    ;;
+
+  orphans)
+    connect_once
+    ALL="$(wt_sql "$WT_DB_MAINT" "SELECT datname FROM pg_database WHERE left(datname, ${#WT_DB_PREFIX}) = $(wt_sql_quote "$WT_DB_PREFIX") ORDER BY datname;")" ||
+      wt_die "could not list the databases. Nothing was dropped."
+    ORPHANS=""
+    OWNED=""
+    COUNT=0
+    while IFS= read -r db; do
+      [ -n "$db" ] || continue
+      if is_live "$db"; then
+        echo "  ✓ $db: kept, its worktree is live"
+        continue
+      fi
+      # A shadow companion travels with its base; one whose base is gone is
+      # handled through the base name as well.
+      base="${db%"$WT_DB_SHADOW_SUFFIX"}"
+      if [ "$base" != "$db" ] && is_live "$base"; then
+        echo "  ✓ $db: kept, its worktree is live"
+        continue
+      fi
+      case "$WT_NL$ORPHANS" in *"$WT_NL$base$WT_NL"*) continue ;; esac
+      case "$WT_NL$OWNED" in
+        *"$WT_NL$base$WT_NL"*) echo "  ✓ $db: kept with $base"; continue ;;
+      esac
+      owner="$(wt_marker_path "$(wt_db_comment "$db")")" || wt_die "could not read the owner of $db. Nothing was dropped."
+      if [ -n "$owner" ] && [ -d "$owner" ]; then
+        echo "  ✓ $db: kept, its owner path still exists ($owner)"
+        OWNED="$OWNED$db$WT_NL"
+        continue
+      fi
+      ORPHANS="$ORPHANS$base$WT_NL"
+      COUNT=$((COUNT + 1))
+    done <<LIST
+$ALL
+LIST
+    echo "  $COUNT orphan(s): no worktree in 'git worktree list'"
+    while IFS= read -r db; do
+      [ -n "$db" ] || continue
+      drop_pair "$db"
+    done <<LIST
+$ORPHANS
+LIST
+    ;;
+esac
+
+if [ "$DRY_RUN" -eq 1 ]; then
+  echo "✓ dry run: 0 dropped · kept in use $KEPT · absent $ABSENT · refused $REFUSED · failed $FAILED"
+else
+  echo "✓ dropped $DROPPED · kept in use $KEPT · absent $ABSENT · refused $REFUSED · failed $FAILED"
+fi
+[ "$REFUSED" -eq 0 ] || exit 3
+[ "$FAILED" -eq 0 ] || exit 1
